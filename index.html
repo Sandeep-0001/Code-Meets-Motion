@@ -1,0 +1,460 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>High-Contrast Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000000; font-family: 'Courier New', Courier, monospace; }
+        canvas { display: block; }
+        #video-input { display: none; transform: scaleX(-1); }
+        #ui {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            color: #00ff88;
+            pointer-events: none;
+            z-index: 10;
+            text-shadow: 0 0 5px #00ff88;
+        }
+        h1 { margin: 0; font-size: 1.5rem; text-transform: uppercase; letter-spacing: 2px; }
+        .instructions { color: #ffffff; margin-top: 10px; font-size: 0.9rem; line-height: 1.5; opacity: 0.9; }
+        .highlight { color: #ff0055; font-weight: bold; }
+        .status-box { 
+            margin-top: 15px; 
+            padding: 10px; 
+            border: 1px solid #333; 
+            background: rgba(0,0,0,0.5); 
+            width: fit-content;
+        }
+    </style>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="ui">
+        <h1>Neon Particle Engine</h1>
+        <div class="instructions">
+            <p>👋 <b>Open Palm:</b> Move/Repel particles</p>
+            <p>👌 <b>Pinch:</b> Switch Shape</p>
+            <p>✊ <b>Fist:</b> <span class="highlight">EXPLOSION</span></p>
+        </div>
+        <div class="status-box">
+            <div>Status: <span id="status">Initializing...</span></div>
+            <div>Shape: <span id="shape-name">Sphere</span></div>
+            <div>Gesture: <span id="gesture-name">None</span></div>
+        </div>
+    </div>
+
+    <video id="video-input"></video>
+
+<script>
+    // --- CONFIGURATION ---
+    const PARTICLE_COUNT = 4000;
+    const PARTICLE_SIZE = 0.25;
+    const INTERACTION_RADIUS = 5;
+    
+    // --- STATE ---
+    let currentShapeIndex = 0;
+    let isPinching = false;
+    let isFist = false;
+    let explosionTriggered = false;
+    let lastPinchTime = 0;
+    let handPosition = new THREE.Vector3(0, 0, 0);
+    let isHandDetected = false;
+    let time = 0;
+
+    // --- THREE.JS SETUP ---
+    const scene = new THREE.Scene();
+    // High contrast black background
+    scene.background = new THREE.Color(0x000000);
+    // Slight fog for depth perception
+    scene.fog = new THREE.FogExp2(0x000000, 0.015);
+
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    camera.position.z = 20;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(window.devicePixelRatio);
+    
+    // Tone mapping for glow effect
+    renderer.toneMapping = THREE.ReinhardToneMapping;
+    renderer.toneMappingExposure = 2.0;
+    document.body.appendChild(renderer.domElement);
+
+    // --- TEXTURE GENERATION (Glowing Dot) ---
+    const getGlowTexture = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 64;
+        canvas.height = 64;
+        const ctx = canvas.getContext('2d');
+        
+        // Radial gradient for soft glow
+        const gradient = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+        gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');
+        gradient.addColorStop(0.2, 'rgba(255, 255, 255, 0.8)');
+        gradient.addColorStop(0.5, 'rgba(255, 255, 255, 0.2)');
+        gradient.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        
+        ctx.fillStyle = gradient;
+        ctx.fillRect(0, 0, 64, 64);
+        
+        const texture = new THREE.Texture(canvas);
+        texture.needsUpdate = true;
+        return texture;
+    };
+
+    // --- PARTICLES ---
+    const particlesGeometry = new THREE.BufferGeometry();
+    const positions = new Float32Array(PARTICLE_COUNT * 3);
+    const targetPositions = new Float32Array(PARTICLE_COUNT * 3);
+    const velocities = new Float32Array(PARTICLE_COUNT * 3); // For physics
+    const colors = new Float32Array(PARTICLE_COUNT * 3);
+    const sizes = new Float32Array(PARTICLE_COUNT);
+
+    const particlesMaterial = new THREE.PointsMaterial({
+        size: PARTICLE_SIZE,
+        map: getGlowTexture(),
+        transparent: true,
+        opacity: 0.9,
+        vertexColors: true,
+        blending: THREE.AdditiveBlending, // Key for "Neon" look
+        depthWrite: false,
+        sizeAttenuation: true
+    });
+
+    // Init
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+        positions[i * 3] = (Math.random() - 0.5) * 30;
+        positions[i * 3 + 1] = (Math.random() - 0.5) * 30;
+        positions[i * 3 + 2] = (Math.random() - 0.5) * 30;
+        
+        velocities[i*3] = 0;
+        velocities[i*3+1] = 0;
+        velocities[i*3+2] = 0;
+
+        colors[i * 3] = 0;
+        colors[i * 3 + 1] = 0.5;
+        colors[i * 3 + 2] = 1;
+        
+        sizes[i] = PARTICLE_SIZE; // dynamic sizing
+    }
+
+    particlesGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    particlesGeometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    particlesGeometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1)); // We won't use this directly in standard material but good for custom shader expansion later
+
+    const particleSystem = new THREE.Points(particlesGeometry, particlesMaterial);
+    scene.add(particleSystem);
+
+    // --- SHAPE MATH ---
+    function getSphere(i) {
+        const r = 8;
+        const theta = Math.random() * Math.PI * 2;
+        const phi = Math.acos((Math.random() * 2) - 1);
+        return {
+            x: r * Math.sin(phi) * Math.cos(theta),
+            y: r * Math.sin(phi) * Math.sin(theta),
+            z: r * Math.cos(phi)
+        };
+    }
+
+    function getHeart(i) {
+        const t = Math.random() * Math.PI * 2;
+        // Improved heart distribution
+        let x = 16 * Math.pow(Math.sin(t), 3);
+        let y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+        let z = (Math.random() - 0.5) * 5; 
+        const scale = 0.45;
+        return { x: x * scale, y: y * scale, z: z };
+    }
+
+    function getTorus(i) {
+        // Doughnut shape
+        const u = Math.random() * Math.PI * 2;
+        const v = Math.random() * Math.PI * 2;
+        const R = 7; // Major radius
+        const r = 2.5; // Minor radius
+        return {
+            x: (R + r * Math.cos(v)) * Math.cos(u),
+            y: (R + r * Math.cos(v)) * Math.sin(u),
+            z: r * Math.sin(v)
+        };
+    }
+    
+    function getDNA(i) {
+        // Double Helix
+        const t = i * 0.1;
+        const radius = 4;
+        const height = (i / PARTICLE_COUNT) * 25 - 12.5;
+        // Two strands
+        const offset = (i % 2 === 0) ? 0 : Math.PI;
+        return {
+            x: Math.cos(t * 0.5 + offset) * radius,
+            y: height,
+            z: Math.sin(t * 0.5 + offset) * radius
+        };
+    }
+
+    const shapes = [
+        { name: "Sphere", func: getSphere },
+        { name: "Heart", func: getHeart },
+        { name: "Donut", func: getTorus },
+        { name: "DNA", func: getDNA }
+    ];
+
+    function calculateTargetPositions() {
+        const shapeFunc = shapes[currentShapeIndex].func;
+        document.getElementById('shape-name').innerText = shapes[currentShapeIndex].name;
+        
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const pos = shapeFunc(i);
+            targetPositions[i * 3] = pos.x;
+            targetPositions[i * 3 + 1] = pos.y;
+            targetPositions[i * 3 + 2] = pos.z;
+        }
+    }
+
+    calculateTargetPositions();
+
+    // --- ANIMATION & PHYSICS ---
+    
+    function updateParticles() {
+        const positionsAttr = particlesGeometry.attributes.position;
+        const colorsAttr = particlesGeometry.attributes.color;
+
+        // Base color HSL: Blue/Purple range
+        // We will shift hue based on movement
+        
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+            const ix = i * 3;
+            const iy = i * 3 + 1;
+            const iz = i * 3 + 2;
+
+            // Current Position
+            let px = positions[ix];
+            let py = positions[iy];
+            let pz = positions[iz];
+
+            // Target Position
+            let tx = targetPositions[ix];
+            let ty = targetPositions[iy];
+            let tz = targetPositions[iz];
+
+            // --- 1. EXPLOSION PHYSICS (Fist) ---
+            if (isFist) {
+                // Rush to center first, then explode out? 
+                // Let's do a "Scatter" effect where they fly away from center
+                const dx = px - 0; // Center is 0,0,0
+                const dy = py - 0;
+                const dz = pz - 0;
+                const dist = Math.sqrt(dx*dx + dy*dy + dz*dz) + 0.1;
+                
+                // Explosive force outwards
+                const force = 15 / dist; 
+                velocities[ix] += (dx/dist) * force * 0.05;
+                velocities[iy] += (dy/dist) * force * 0.05;
+                velocities[iz] += (dz/dist) * force * 0.05;
+                
+                // Color Flash: White/Yellow
+                colorsAttr.setXYZ(i, 1.0, 0.9, 0.5);
+                
+            } else {
+                // Regular Shape Seeking behavior
+                // Spring force towards target
+                const springStrength = 0.03;
+                const damping = 0.92; // Friction
+
+                velocities[ix] += (tx - px) * springStrength;
+                velocities[iy] += (ty - py) * springStrength;
+                velocities[iz] += (tz - pz) * springStrength;
+                
+                velocities[ix] *= damping;
+                velocities[iy] *= damping;
+                velocities[iz] *= damping;
+                
+                // --- 2. HAND INTERACTION (Repel/Attract) ---
+                if (isHandDetected) {
+                    const mouseX = handPosition.x;
+                    const mouseY = handPosition.y;
+                    const mouseZ = 0; // Hand is roughly at z=0 plane
+
+                    const dx = px - mouseX;
+                    const dy = py - mouseY;
+                    const dz = pz - mouseZ;
+                    const dist = Math.sqrt(dx*dx + dy*dy + dz*dz);
+
+                    if (dist < INTERACTION_RADIUS) {
+                        const force = (INTERACTION_RADIUS - dist) * 0.15;
+                        
+                        if (isPinching) {
+                            // ATTRACTION (Black Hole effect)
+                            velocities[ix] -= (dx/dist) * force * 2;
+                            velocities[iy] -= (dy/dist) * force * 2;
+                            velocities[iz] -= (dz/dist) * force * 2;
+                            
+                            // Color: Red/Pink
+                            colorsAttr.setXYZ(i, 1.0, 0.1, 0.4);
+                        } else {
+                            // REPULSION (Force field)
+                            velocities[ix] += (dx/dist) * force;
+                            velocities[iy] += (dy/dist) * force;
+                            velocities[iz] += (dz/dist) * force;
+                        }
+                    }
+                }
+                
+                // --- 3. DYNAMIC COLORING ---
+                if (!isFist && !isPinching) {
+                    // Calculate speed
+                    const speed = Math.sqrt(velocities[ix]**2 + velocities[iy]**2 + velocities[iz]**2);
+                    
+                    // Idle color (Cool Blue/Cyan)
+                    let r = 0.1;
+                    let g = 0.4;
+                    let b = 0.9;
+
+                    // If moving fast, shift to warm colors (Neon)
+                    if (speed > 0.1) {
+                        r = 0.1 + speed * 2; // Add red
+                        g = 0.4 + speed;     // Add green
+                        b = 0.9 - speed;     // Reduce blue
+                    }
+                    
+                    colorsAttr.setXYZ(i, Math.min(r,1), Math.min(g,1), Math.min(b,1));
+                }
+            }
+
+            // Apply Velocity
+            positions[ix] += velocities[ix];
+            positions[iy] += velocities[iy];
+            positions[iz] += velocities[iz];
+        }
+
+        positionsAttr.needsUpdate = true;
+        colorsAttr.needsUpdate = true;
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        time += 0.01;
+        
+        // Slow rotation of entire system
+        particleSystem.rotation.y = time * 0.1;
+        particleSystem.rotation.z = Math.sin(time * 0.2) * 0.1;
+
+        updateParticles();
+        renderer.render(scene, camera);
+    }
+    animate();
+
+    // --- MEDIAPIPE LOGIC ---
+    const videoElement = document.getElementById('video-input');
+    const statusElement = document.getElementById('status');
+    const gestureElement = document.getElementById('gesture-name');
+
+    function onResults(results) {
+        if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+            isHandDetected = true;
+            statusElement.innerText = "Tracking Active";
+            statusElement.style.color = "#00ff88";
+
+            const landmarks = results.multiHandLandmarks[0];
+            const indexTip = landmarks[8];
+            const thumbTip = landmarks[4];
+            const middleTip = landmarks[12];
+            const ringTip = landmarks[16];
+            const pinkyTip = landmarks[20];
+            const wrist = landmarks[0];
+
+            // 1. Position Mapping
+            // Map 0..1 to World Coordinates
+            const x = (0.5 - indexTip.x) * 30; 
+            const y = (0.5 - indexTip.y) * 20;
+            handPosition.set(x, y, 0);
+
+            // 2. Pinch Detection (Thumb + Index)
+            const pinchDist = Math.hypot(indexTip.x - thumbTip.x, indexTip.y - thumbTip.y);
+            
+            // 3. Fist Detection (Check if all finger tips are close to wrist/palm center)
+            // Simplified: Check if tips are below a certain Y threshold relative to knuckles or just close to wrist
+            // Better method: Average distance of all tips to wrist
+            const fingers = [indexTip, middleTip, ringTip, pinkyTip];
+            let avgDistToWrist = 0;
+            fingers.forEach(f => {
+                avgDistToWrist += Math.hypot(f.x - wrist.x, f.y - wrist.y);
+            });
+            avgDistToWrist /= 4;
+
+            if (avgDistToWrist < 0.25) { // Fist threshold
+                isFist = true;
+                gestureElement.innerText = "FIST (Explode)";
+                gestureElement.style.color = "#ff0055";
+                isPinching = false;
+            } else if (pinchDist < 0.05) { // Pinch threshold
+                isFist = false;
+                if (!isPinching) {
+                    isPinching = true;
+                    // Debounced shape switch
+                    if (Date.now() - lastPinchTime > 1000) {
+                        currentShapeIndex = (currentShapeIndex + 1) % shapes.length;
+                        calculateTargetPositions();
+                        lastPinchTime = Date.now();
+                    }
+                }
+                gestureElement.innerText = "PINCH (Shape Shift)";
+                gestureElement.style.color = "#ffff00";
+            } else {
+                isFist = false;
+                isPinching = false;
+                gestureElement.innerText = "OPEN PALM";
+                gestureElement.style.color = "#00ff88";
+            }
+
+        } else {
+            isHandDetected = false;
+            statusElement.innerText = "No Hand Detected";
+            statusElement.style.color = "grey";
+            gestureElement.innerText = "-";
+            isFist = false;
+            isPinching = false;
+        }
+    }
+
+    const hands = new Hands({locateFile: (file) => {
+        return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+    }});
+
+    hands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.5,
+        minTrackingConfidence: 0.5
+    });
+
+    hands.onResults(onResults);
+
+    const cameraUtils = new Camera(videoElement, {
+        onFrame: async () => {
+            await hands.send({image: videoElement});
+        },
+        width: 640,
+        height: 480
+    });
+    cameraUtils.start();
+
+    // Responsive
+    window.addEventListener('resize', () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+
+</script>
+</body>
+</html>
